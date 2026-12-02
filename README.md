@@ -150,6 +150,18 @@ Then run:
 `hacs.yaml` is the source of truth for *which* community code is installed,
 HACS handles the *how*.
 
+## Health check
+
+Run this first after any long break, from the repo root on the home LAN:
+
+```bash
+bash scripts/doctor                     # network, SSH, config, add-ons, HACS
+export HA_TOKEN='<long-lived token>'    # optional: unlocks entity checks
+bash scripts/doctor
+```
+
+Read-only; it reports PASS/WARN/FAIL per check and changes nothing.
+
 ## Troubleshooting
 
 ```bash
