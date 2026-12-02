@@ -1,0 +1,16 @@
+# Makes iOS Glass the default theme for every user and dashboard.
+# `frontend: default_theme:` is not a valid YAML option (it put HA into
+# recovery mode), so the default is set at startup via frontend.set_theme.
+# Users can still pick a different theme in Profile -> Theme.
+automation:
+  - id: default_theme_on_start
+    alias: System · Apply default theme at startup
+    mode: single
+    triggers:
+      - trigger: homeassistant
+        event: start
+    actions:
+      - action: frontend.set_theme
+        data:
+          name: iOS Glass
+          mode: dark

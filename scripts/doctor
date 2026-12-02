@@ -55,7 +55,7 @@ if out="$("${SSH[@]}" 'echo ok' 2>&1)" && [[ "$out" == *ok* ]]; then
   have_ssh=1
 else
   bad "SSH failed: $(tail -1 <<<"$out")"
-  info "Connection refused   -> SSH add-on stopped: HA UI > Settings > Add-ons > Advanced SSH > Start"
+  info "Connection refused   -> SSH add-on stopped: HA UI > Settings > Apps (formerly Add-ons) > Advanced SSH > Start"
   info "Permission denied    -> your Mac key isn't in the add-on's authorized_keys"
   info "Without SSH, stage 3 is skipped (you can still log in via the browser)."
 fi
