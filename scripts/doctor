@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# doctor — one-shot health check for the Home Assistant Green behind this repo.
+#
+# Run from your workstation on the home LAN, from the repo root:
+#   bash scripts/doctor
+#
+# Works in stages, so it is useful before you have a token:
+#   1. Network   — is HA answering at HA_HOST? (no login needed)
+#   2. SSH       — is the Advanced SSH add-on reachable with your key?
+#   3. On-Green  — config git state, add-ons, `ha core check`, HACS plugins,
+#                  remote-access setup, password users        (needs SSH)
+#   4. API       — token valid, HA version, failed integrations,
+#                  every entity the dashboard/packages reference (needs HA_TOKEN)
+#
+# Read-only: it changes nothing on the Green. Prints no secrets.
+#
+# Env: HA_HOST (default homeassistant.local:8123), HA_TOKEN (optional),
+#      HA_SCHEME (default http), HA_SSH_PORT (default 22222), HA_SSH_USER (root)
+
+set -uo pipefail
+
+HA_HOST="${HA_HOST:-homeassistant.local:8123}"
+HA_SCHEME="${HA_SCHEME:-http}"
+SSH_HOST="${HA_SSH_HOST:-${HA_HOST%%:*}}"
+SSH_PORT="${HA_SSH_PORT:-22222}"
+SSH_USER="${HA_SSH_USER:-root}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE="${HA_SCHEME}://${HA_HOST}"
+
+pass=0; warn=0; fail=0
+hdr()  { printf '\n\033[1;35m== %s ==\033[0m\n' "$*"; }
+ok()   { printf '  \033[1;32mPASS\033[0m %s\n' "$*"; pass=$((pass+1)); }
+wn()   { printf '  \033[1;33mWARN\033[0m %s\n' "$*"; warn=$((warn+1)); }
+bad()  { printf '  \033[1;31mFAIL\033[0m %s\n' "$*"; fail=$((fail+1)); }
+info() { printf '       %s\n' "$*"; }
+
+# ---------------------------------------------------------------- 1. network
+hdr "1. Network"
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${BASE}/manifest.json" || true)"
+if [[ "$code" == "200" ]]; then
+  ok "Home Assistant answering at ${BASE}"
+else
+  bad "No answer from ${BASE} (HTTP ${code:-none})"
+  info "Are you on the home Wi-Fi? If homeassistant.local doesn't resolve, find"
+  info "the Green's IP in your router and re-run with HA_HOST=<ip>:8123"
+fi
+
+# ---------------------------------------------------------------- 2. ssh
+hdr "2. SSH (Advanced SSH add-on, port ${SSH_PORT})"
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new
+     -p "$SSH_PORT" "${SSH_USER}@${SSH_HOST}")
+have_ssh=0
+if out="$("${SSH[@]}" 'echo ok' 2>&1)" && [[ "$out" == *ok* ]]; then
+  ok "SSH works as ${SSH_USER}@${SSH_HOST}"
+  have_ssh=1
+else
+  bad "SSH failed: $(tail -1 <<<"$out")"
+  info "Connection refused   -> SSH add-on stopped: HA UI > Settings > Add-ons > Advanced SSH > Start"
+  info "Permission denied    -> your Mac key isn't in the add-on's authorized_keys"
+  info "Without SSH, stage 3 is skipped (you can still log in via the browser)."
+fi
+
+# ---------------------------------------------------------------- 3. on-green
+if (( have_ssh )); then
+  hdr "3. On the Green"
+
+  # Config repo sync state.
+  g="$("${SSH[@]}" 'cd /config && git fetch -q origin 2>/dev/null; b=$(git rev-parse --abbrev-ref HEAD); echo "$b|$(git rev-parse --short HEAD)|$(git rev-parse --short origin/main 2>/dev/null)|$(git status --porcelain --untracked-files=no | wc -l)"' 2>/dev/null)"
+  IFS='|' read -r gb gh gm gd <<<"$g"
+  if [[ -z "$gb" ]]; then
+    bad "/config is not a git checkout"
+  elif [[ "$gb" == "main" && "$gh" == "$gm" ]]; then
+    ok "/config on main at ${gh} (matches GitHub)"
+  else
+    wn "/config on '${gb}' at ${gh}, GitHub main is ${gm} — Git Pull hasn't synced"
+    info "Fix: ssh -p ${SSH_PORT} ${SSH_USER}@${SSH_HOST} 'ha addons restart core_git_pull'"
+  fi
+  [[ "${gd:-0}" != "0" ]] && wn "${gd} tracked file(s) edited directly on the Green (would block a pull)"
+
+  # Config validity.
+  if cc="$("${SSH[@]}" 'ha core check' 2>&1)"; then
+    ok "ha core check: configuration valid"
+  else
+    bad "ha core check failed:"; sed 's/^/         /' <<<"$cc" | tail -15
+  fi
+
+  # Core / OS versions + add-ons (fetched remotely, parsed locally).
+  read -r -d '' PY_VERSIONS <<'PY'
+import json, sys
+G = "\033[1;32mPASS\033[0m"; Y = "\033[1;33mWARN\033[0m"
+parts = sys.stdin.read().split("@@")
+def d(i):
+    try:
+        return json.loads(parts[i])["data"]
+    except Exception:
+        return {}
+for label, info in (("Core", d(0)), ("HAOS", d(1))):
+    if not info:
+        continue
+    cur, new = info.get("version"), info.get("version_latest")
+    if info.get("update_available"):
+        print("  %s %s %s (update %s available)" % (Y, label, cur, new))
+    else:
+        print("  %s %s %s (current)" % (G, label, cur))
+adds = d(2).get("addons", [])
+print("       Add-ons (%d):" % len(adds))
+for a in sorted(adds, key=lambda a: a["name"].lower()):
+    flag = " [update]" if a.get("update_available") else ""
+    print("         - %s: %s%s" % (a["name"], a.get("state"), flag))
+slugs = [a["slug"].lower() for a in adds]
+if "core_git_pull" not in slugs:
+    print("  %s Git Pull add-on not installed (repo will not deploy)" % Y)
+keys = ("cloudflared", "duckdns", "tailscale", "wireguard", "zerotier", "nginx")
+remote = [a["name"] for a in adds if any(k in a["slug"].lower() for k in keys)]
+if remote:
+    print("  %s Remote-access add-on(s): %s" % (G, ", ".join(remote)))
+PY
+  "${SSH[@]}" 'ha core info --raw-json; echo "@@"; ha os info --raw-json; echo "@@"; ha addons --raw-json' 2>/dev/null \
+    | python3 -c "$PY_VERSIONS"
+
+  # Remote access, users, HACS plugins — read on the Green from .storage.
+  # Prints URLs, usernames and plugin names only; never tokens or hashes.
+  read -r -d '' PY_STORAGE <<'PY'
+import json, os
+G = "\033[1;32mPASS\033[0m"; Y = "\033[1;33mWARN\033[0m"
+def load(p):
+    try:
+        return json.load(open(p))["data"]
+    except Exception:
+        return None
+c = load("/config/.storage/core.config") or {}
+print("       External URL: %s" % (c.get("external_url") or "(none set)"))
+print("       Internal URL: %s" % (c.get("internal_url") or "(none set)"))
+if os.path.exists("/config/.storage/cloud"):
+    print("  %s Nabu Casa cloud configured: remote URL is in Settings > Home Assistant Cloud" % G)
+creds = load("/config/.storage/auth_provider.homeassistant") or {}
+logins = [u.get("username") for u in creds.get("users", [])]
+print("       Password logins on this Green: %s" % (", ".join(logins) or "(none)"))
+res = load("/config/.storage/lovelace_resources") or {}
+urls = " ".join(i.get("url", "") for i in res.get("items", []))
+for plug in ("lovelace-mushroom", "lovelace-card-mod", "mini-media-player", "tv-card", "scheduler-card"):
+    on_disk = os.path.isdir("/config/www/community/" + plug)
+    reg = plug in urls
+    print("  %s HACS %s: %s, %s" % (G if on_disk and reg else Y, plug,
+          "installed" if on_disk else "NOT installed",
+          "registered" if reg else "NOT registered"))
+PY
+  "${SSH[@]}" python3 - <<<"$PY_STORAGE" 2>/dev/null \
+    || wn "could not read .storage on the Green"
+fi
+
+# ---------------------------------------------------------------- 4. api
+hdr "4. API (token)"
+if [[ -z "${HA_TOKEN:-}" ]]; then
+  wn "HA_TOKEN not set — skipping entity checks"
+  info "Log in at ${BASE}, avatar > Security > Long-lived access tokens > Create,"
+  info "then: export HA_TOKEN='<paste>' and re-run."
+else
+  AUTH=(-H "Authorization: Bearer ${HA_TOKEN}")
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${AUTH[@]}" "${BASE}/api/" || true)"
+  if [[ "$code" != "200" ]]; then
+    bad "Token rejected (HTTP ${code}) — it was probably revoked; create a new one"
+  else
+    ok "Token valid"
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    curl -fsS "${AUTH[@]}" "${BASE}/api/states" >"$tmp/states.json"
+    curl -fsS "${AUTH[@]}" "${BASE}/api/config/config_entries/entry" >"$tmp/entries.json" 2>/dev/null || echo '[]' >"$tmp/entries.json"
+    python3 - "$REPO" "$tmp/states.json" "$tmp/entries.json" <<'PY'
+import json,sys,re,glob,os
+repo,sp,ep=sys.argv[1:4]
+G="\033[1;32mPASS\033[0m"; Y="\033[1;33mWARN\033[0m"; R="\033[1;31mFAIL\033[0m"
+st={s["entity_id"]:s for s in json.load(open(sp))}
+print(f"       {len(st)} entities live on the Green")
+
+entries=json.load(open(ep))
+broken=[e for e in entries if e.get("state") not in ("loaded","not_loaded") or (e.get("state")=="not_loaded" and not e.get("disabled_by"))]
+if broken:
+    print(f"  {R} {len(broken)} integration(s) not working:")
+    for e in sorted(broken,key=lambda e:e["domain"]):
+        why=e.get("reason") or ""
+        print(f"         - {e['domain']} ({e.get('title','')}): {e['state']}{' — '+why if why else ''}")
+else:
+    print(f"  {G} all {len(entries)} integrations loaded")
+
+pat=re.compile(r"\b(?:light|switch|sensor|binary_sensor|media_player|camera|climate|person|weather|script|scene|zone|sun|lock|cover|fan|input_boolean|update)\.[a-z0-9_]+")
+skip_services={"turn_on","turn_off","toggle","media_pause","media_play","reload","create","create_automatic"}
+want=set()
+for f in glob.glob(os.path.join(repo,"dashboards/*.yaml"))+glob.glob(os.path.join(repo,"packages/*.yaml"))+[os.path.join(repo,"scripts.yaml")]:
+    want|={e for e in pat.findall(open(f).read()) if e.split(".",1)[1] not in skip_services}
+missing=sorted(e for e in want if e not in st)
+unav=sorted(e for e in want if e in st and st[e]["state"] in ("unavailable","unknown"))
+good=len(want)-len(missing)-len(unav)
+print(f"  {G if not missing and not unav else Y} repo references {len(want)} entities: {good} working, {len(unav)} unavailable, {len(missing)} missing")
+if unav:
+    print("       Unavailable (integration down / needs re-login):")
+    for e in unav: print(f"         - {e}")
+if missing:
+    print("       Missing (name in YAML doesn't exist on the Green):")
+    for e in missing: print(f"         - {e}")
+
+w=st.get("weather.forecast_home")
+print(f"  {G if w else Y} weather: " + (f"{w['state']}, {w['attributes'].get('temperature')}°" if w else "no weather.forecast_home (add Met.no integration)"))
+p=st.get("person.dan")
+print(f"  {G if p else Y} person.dan: " + (p["state"] if p else "not found — check Settings > People"))
+PY
+  fi
+fi
+
+hdr "Summary"
+printf '  %d pass, %d warn, %d fail\n' "$pass" "$warn" "$fail"
+info "(sub-checks inside stages 3-4 print their own PASS/WARN lines)"
